@@ -215,8 +215,34 @@ def find_repository_root(start_path: str = None) -> Optional[str]:
         if (path / '.wikijs_mcp').exists():
             return str(path)
     
-    # If no repository markers found, use current directory
-    return str(current_path)
+    # A source file without a repository marker belongs to its parent directory.
+    return str(current_path.parent if current_path.is_file() else current_path)
+
+def _mapping_identity(file_path: str):
+    canonical = str(Path(file_path).resolve())
+    return canonical, find_repository_root(canonical) or ""
+
+
+def _find_file_mapping(db, file_path: str):
+    """Use absolute identity. Migrate a legacy relative row only when proven."""
+    canonical, repo_root = _mapping_identity(file_path)
+    mapping = db.query(FileMapping).filter(FileMapping.file_path == canonical).first()
+    if mapping:
+        return mapping
+    # The old schema used a globally unique raw relative filename. Do not
+    # infer which repository owned it unless both root and original bytes match.
+    try:
+        relative = str(Path(canonical).relative_to(repo_root))
+    except ValueError:
+        return None
+    legacy = db.query(FileMapping).filter(
+        FileMapping.file_path == relative, FileMapping.repository_root == repo_root
+    ).first()
+    if legacy and legacy.file_hash and legacy.file_hash == get_file_hash(canonical):
+        legacy.file_path = canonical
+        return legacy
+    return None
+
 
 def extract_code_structure(file_path: str) -> Dict[str, Any]:
     """Extract classes and functions from Python files using AST."""
@@ -378,6 +404,11 @@ async def wikijs_update_page(page_id: int, title: str = None, content: str = Non
     Returns:
         JSON string with update status
     """
+    return await _update_page(page_id, title, content)
+
+
+async def _update_page(page_id: int, title: str = None, content: str = None,
+                       expected_content: str = None) -> str:
     try:
         await wikijs.authenticate()
         
@@ -394,6 +425,11 @@ async def wikijs_update_page(page_id: int, title: str = None, content: str = Non
                     isPrivate
                     isPublished
                     locale
+                    editor
+                    scriptCss
+                    scriptJs
+                    publishStartDate
+                    publishEndDate
                     tags {
                         tag
                     }
@@ -408,11 +444,17 @@ async def wikijs_update_page(page_id: int, title: str = None, content: str = Non
         if not current_page:
             return json.dumps({"error": f"Page with ID {page_id} not found"})
         
+        if expected_content is not None and current_page["content"] != expected_content:
+            return json.dumps({"error": "Page content changed. Read the page again before updating."})
+        required = ("editor", "scriptCss", "scriptJs", "publishStartDate", "publishEndDate")
+        if any(field not in current_page for field in required):
+            return json.dumps({"error": "Page metadata incomplete; refusing to clear formatting or publication dates."})
+
         # GraphQL mutation to update a page
         mutation = """
-        mutation($id: Int!, $content: String!, $description: String!, $editor: String!, $isPrivate: Boolean!, $isPublished: Boolean!, $locale: String!, $path: String!, $scriptCss: String, $scriptJs: String, $tags: [String]!, $title: String!) {
+        mutation($id: Int!, $content: String!, $description: String!, $editor: String!, $isPrivate: Boolean!, $isPublished: Boolean!, $locale: String!, $path: String!, $publishStartDate: Date, $publishEndDate: Date, $scriptCss: String, $scriptJs: String, $tags: [String]!, $title: String!) {
             pages {
-                update(id: $id, content: $content, description: $description, editor: $editor, isPrivate: $isPrivate, isPublished: $isPublished, locale: $locale, path: $path, scriptCss: $scriptCss, scriptJs: $scriptJs, tags: $tags, title: $title) {
+                update(id: $id, content: $content, description: $description, editor: $editor, isPrivate: $isPrivate, isPublished: $isPublished, locale: $locale, path: $path, publishStartDate: $publishStartDate, publishEndDate: $publishEndDate, scriptCss: $scriptCss, scriptJs: $scriptJs, tags: $tags, title: $title) {
                     responseResult {
                         succeeded
                         errorCode
@@ -438,13 +480,15 @@ async def wikijs_update_page(page_id: int, title: str = None, content: str = Non
             "id": page_id,
             "content": new_content,
             "description": current_page.get("description", ""),
-            "editor": "markdown",
+            "editor": current_page["editor"],
             "isPrivate": current_page.get("isPrivate", False),
             "isPublished": current_page.get("isPublished", True),
             "locale": current_page.get("locale", "en"),
             "path": current_page["path"],
-            "scriptCss": "",
-            "scriptJs": "",
+            "scriptCss": current_page["scriptCss"],
+            "scriptJs": current_page["scriptJs"],
+            "publishStartDate": current_page["publishStartDate"] or None,
+            "publishEndDate": current_page["publishEndDate"] or None,
             "tags": [tag["tag"] for tag in current_page.get("tags", [])],
             "title": new_title
         }
@@ -497,6 +541,7 @@ async def wikijs_get_page(page_id: int = None, slug: str = None) -> str:
                         path
                         title
                         content
+                        contentType
                         description
                         isPrivate
                         isPublished
@@ -520,6 +565,7 @@ async def wikijs_get_page(page_id: int = None, slug: str = None) -> str:
                         path
                         title
                         content
+                        contentType
                         description
                         isPrivate
                         isPublished
@@ -552,7 +598,7 @@ async def wikijs_get_page(page_id: int = None, slug: str = None) -> str:
             "pageId": page_data.get("id"),
             "title": page_data.get("title"),
             "content": page_data.get("content"),
-            "contentType": "markdown",
+            "contentType": page_data.get("contentType"),
             "lastModified": page_data.get("updatedAt"),
             "path": page_data.get("path"),
             "isPublished": page_data.get("isPublished"),
@@ -567,64 +613,77 @@ async def wikijs_get_page(page_id: int = None, slug: str = None) -> str:
         logger.error(error_msg)
         return json.dumps({"error": error_msg})
 
+async def _space_scope(space_id: str = None, locale: str = None):
+    """Resolve the stable locale:path ID (or a real root page ID)."""
+    if not space_id:
+        return "", locale
+    scope = str(space_id).strip()
+    if scope.isdigit():
+        response = await wikijs.graphql_request(
+            "query { pages { list { id path locale } } }"
+        )
+        matches = [p for p in response.get("data", {}).get("pages", {}).get("list", [])
+                   if str(p.get("id")) == scope and "/" not in p.get("path", "")]
+        if len(matches) != 1:
+            raise ValueError("Unknown space ID. Use a current space ID from list_spaces.")
+        page = matches[0]
+        scope = page["path"]
+        if locale and locale != page["locale"]:
+            raise ValueError("Space and locale differ.")
+        locale = page["locale"]
+    elif ":" in scope:
+        space_locale, scope = scope.split(":", 1)
+        if not space_locale or (locale and locale != space_locale):
+            raise ValueError("Space and locale differ.")
+        locale = space_locale
+    scope = scope.strip("/")
+    if not scope or "/" in scope or scope in (".", ".."):
+        raise ValueError("Use a top-level space ID or slug.")
+    return scope, locale
+
+
 @mcp.tool()
-async def wikijs_search_pages(query: str, space_id: str = None) -> str:
-    """
-    Search pages by text in Wiki.js.
-    
-    Args:
-        query: Search query
-        space_id: Space ID to limit search (optional)
-    
-    Returns:
-        JSON string with search results
+async def wikijs_search_pages(query: str, space_id: str = None, locale: str = None) -> str:
+    """Search Wiki.js by text, optionally scoped to a top-level space and locale.
+
+    space_id: stable locale:slug from list_spaces, top-level slug, or real root page ID.
+    locale: Wiki.js locale code; omit to search all locales unless implied by space.
     """
     try:
         await wikijs.authenticate()
-        
-        # GraphQL query for search (fixed - removed invalid suggestions subfields)
+        path, locale = await _space_scope(space_id, locale)
         search_query = """
-        query($query: String!) {
+        query($query: String!, $path: String, $locale: String) {
             pages {
-                search(query: $query, path: "", locale: "en") {
-                    results {
-                        id
-                        title
-                        description
-                        path
-                        locale
-                    }
+                search(query: $query, path: $path, locale: $locale) {
+                    results { id title description path locale }
                     totalHits
                 }
             }
         }
         """
-        
-        variables = {"query": query}
-        
-        response = await wikijs.graphql_request(search_query, variables)
-        
+        response = await wikijs.graphql_request(search_query, {
+            "query": query, "path": path or None, "locale": locale
+        })
         search_data = response.get("data", {}).get("pages", {}).get("search", {})
-        
         results = []
         for item in search_data.get("results", []):
+            item_path = item.get("path") or ""
+            if path and item_path != path and not item_path.startswith(path + "/"):
+                continue
+            if locale and item.get("locale") != locale:
+                continue
             results.append({
-                "pageId": item.get("id"),
-                "title": item.get("title"),
-                "snippet": item.get("description", ""),
-                "score": 1.0,  # Wiki.js doesn't provide scores
-                "path": item.get("path")
+                "pageId": item.get("id"), "title": item.get("title"),
+                "snippet": item.get("description", ""), "score": 1.0,
+                "path": item_path, "locale": item.get("locale")
             })
-        
-        return json.dumps({
-            "results": results, 
-            "total": search_data.get("totalHits", len(results))
-        })
-        
+        return json.dumps({"results": results, "total": len(results)})
     except Exception as e:
         error_msg = f"Search failed: {str(e)}"
         logger.error(error_msg)
         return json.dumps({"error": error_msg})
+
 
 @mcp.tool()
 async def wikijs_list_spaces() -> str:
@@ -664,15 +723,20 @@ async def wikijs_list_spaces() -> str:
             path_parts = page["path"].split("/")
             if len(path_parts) > 0:
                 top_level = path_parts[0] if path_parts[0] else "root"
-                if top_level not in spaces:
-                    spaces[top_level] = {
-                        "spaceId": hash(top_level) % 10000,  # Generate pseudo ID
+                locale = page.get("locale") or ""
+                if not locale:
+                    continue
+                space_key = f"{locale}:{top_level}"
+                if space_key not in spaces:
+                    spaces[space_key] = {
+                        "spaceId": space_key,
                         "name": top_level.replace("-", " ").title(),
                         "slug": top_level,
+                        "locale": locale,
                         "description": f"Pages under /{top_level}",
                         "pageCount": 0
                     }
-                spaces[top_level]["pageCount"] += 1
+                spaces[space_key]["pageCount"] += 1
         
         return json.dumps({"spaces": list(spaces.values())})
         
@@ -737,19 +801,20 @@ async def wikijs_link_file_to_page(file_path: str, page_id: int, relationship: s
         db = get_db()
         
         # Calculate file hash
-        file_hash = get_file_hash(file_path)
-        repo_root = find_repository_root(file_path)
-        
+        canonical, repo_root = _mapping_identity(file_path)
+        file_hash = get_file_hash(canonical)
+
         # Create or update mapping
-        mapping = db.query(FileMapping).filter(FileMapping.file_path == file_path).first()
+        mapping = _find_file_mapping(db, file_path)
         if mapping:
             mapping.page_id = page_id
             mapping.relationship_type = relationship
+            mapping.repository_root = repo_root
             mapping.file_hash = file_hash
             mapping.last_updated = datetime.datetime.utcnow()
         else:
             mapping = FileMapping(
-                file_path=file_path,
+                file_path=canonical,
                 page_id=page_id,
                 relationship_type=relationship,
                 file_hash=file_hash,
@@ -774,6 +839,38 @@ async def wikijs_link_file_to_page(file_path: str, page_id: int, relationship: s
         logger.error(error_msg)
         return json.dumps({"error": error_msg})
 
+def _append_recent_change(content: str, entry: str) -> str:
+    """Append within an existing Markdown Recent Changes section."""
+    lines = content.splitlines(keepends=True)
+    in_fence = None
+    heading = None
+    end = len(lines)
+    for index, line in enumerate(lines):
+        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            token = fence.group(1)
+            if in_fence is None:
+                in_fence = token[0]
+            elif in_fence == token[0]:
+                in_fence = None
+            continue
+        if in_fence:
+            continue
+        if heading is None and re.match(r"^##\s+Recent Changes\s*$", line):
+            heading = index
+        elif heading is not None and re.match(r"^#{1,2}\s+", line):
+            end = index
+            break
+    def separator(text: str) -> str:
+        return "" if text.endswith("\n\n") else "\n" if text.endswith("\n") else "\n\n"
+
+    if heading is None:
+        return content + separator(content) + "## Recent Changes\n\n" + entry
+    before = "".join(lines[:end])
+    after = "".join(lines[end:])
+    return before + separator(before) + entry + separator(entry) + after
+
+
 @mcp.tool()
 async def wikijs_sync_file_docs(file_path: str, change_summary: str, snippet: str = None) -> str:
     """
@@ -790,10 +887,10 @@ async def wikijs_sync_file_docs(file_path: str, change_summary: str, snippet: st
     try:
         db = get_db()
         
-        # Look up page mapping
-        mapping = db.query(FileMapping).filter(FileMapping.file_path == file_path).first()
+        # Look up only a verified canonical mapping.
+        mapping = _find_file_mapping(db, file_path)
         if not mapping:
-            return json.dumps({"error": f"No page mapping found for {file_path}"})
+            return json.dumps({"error": f"No verified page mapping found for {file_path}. Link the file explicitly."})
         
         # Get current page content
         page_response = await wikijs_get_page(page_id=mapping.page_id)
@@ -802,17 +899,17 @@ async def wikijs_sync_file_docs(file_path: str, change_summary: str, snippet: st
         if "error" in page_data:
             return json.dumps({"error": f"Failed to get page: {page_data['error']}"})
         
-        # Append change summary to page content
+        # Generated changes are Markdown; never inject them into a different editor format.
+        if page_data.get("contentType") != "markdown":
+            return json.dumps({"error": "Linked page is not Markdown; edit it explicitly."})
         current_content = page_data.get("content", "")
-        
-        update_section = f"\n\n## Recent Changes\n\n**{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}**: {change_summary}\n"
+        entry = f"**{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}**: {change_summary}\n"
         if snippet:
-            update_section += f"\n```\n{snippet}\n```\n"
-        
-        new_content = current_content + update_section
-        
-        # Update the page
-        update_response = await wikijs_update_page(mapping.page_id, content=new_content)
+            entry += f"\n```\n{snippet}\n```\n"
+        new_content = _append_recent_change(current_content, entry)
+
+        # Detect a changed page between our two reads. This is not a server-side CAS.
+        update_response = await _update_page(mapping.page_id, content=new_content, expected_content=current_content)
         update_data = json.loads(update_response)
         
         if "error" in update_data:
@@ -955,8 +1052,8 @@ async def wikijs_bulk_update_project_docs(
         # Process each affected file
         for file_path in affected_files:
             try:
-                # Check if file has a mapping
-                mapping = db.query(FileMapping).filter(FileMapping.file_path == file_path).first()
+                # Check the canonical file identity, not a raw relative name.
+                mapping = _find_file_mapping(db, file_path)
                 
                 if mapping:
                     # Update existing page
