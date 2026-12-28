@@ -41,5 +41,5 @@ jobs:
           PYTHON_DOTENV_DISABLED: '1'
         run: |
           python --version
-          python -m pytest tests/test_security_dependencies.py --collect-only -q
-          python -m pytest tests/test_security_dependencies.py -q
+          python -m pytest tests/test_security_dependencies.py tests/test_wiki_regression.py --collect-only -q
+          python -m pytest tests/test_security_dependencies.py tests/test_wiki_regression.py -q
